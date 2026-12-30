@@ -79,13 +79,14 @@ def test_send_job_update_prefers_workload_credential(monkeypatch) -> None:
     monkeypatch.setattr(client_module, "get_adam_client", lambda: client)
     captured: dict = {}
 
-    def _post(url, json=None, headers=None):
-        captured.update(url=url, headers=headers)
+    def _post(url, json=None, headers=None, timeout=None):
+        captured.update(url=url, headers=headers, timeout=timeout)
         return _Response(200)
 
     with mock.patch.object(client_module.requests, "post", side_effect=_post):
         assert send_job_update(job_id="job-1", status="running") is True
     assert captured["headers"]["Authorization"] == "Workload wl-secret"
+    assert captured["timeout"] == (5.0, 30.0)
 
 
 def test_send_job_update_falls_back_to_legacy_bearer(monkeypatch) -> None:
@@ -95,10 +96,65 @@ def test_send_job_update_falls_back_to_legacy_bearer(monkeypatch) -> None:
     monkeypatch.setattr(client_module, "get_adam_client", lambda: client)
     captured: dict = {}
 
-    def _post(url, json=None, headers=None):
-        captured.update(headers=headers)
+    def _post(url, json=None, headers=None, timeout=None):
+        captured.update(headers=headers, timeout=timeout)
         return _Response(200)
 
     with mock.patch.object(client_module.requests, "post", side_effect=_post):
         assert send_job_update(job_id="job-1", status="running") is True
     assert captured["headers"]["Authorization"] == "Bearer jwt-token"
+    assert captured["timeout"] == (5.0, 30.0)
+
+
+def test_send_job_update_retries_transient_connect_timeout(monkeypatch) -> None:
+    import requests
+
+    monkeypatch.setenv("ADAM_API_WORKLOAD_CREDENTIAL", "wl-secret")
+    client = _client()
+    monkeypatch.setattr(client_module, "get_adam_client", lambda: client)
+    monkeypatch.setattr(client_module.time, "sleep", lambda _: None)
+    calls: list[int] = []
+
+    def _post(url, json=None, headers=None, timeout=None):
+        calls.append(1)
+        if len(calls) < 2:
+            raise requests.ConnectTimeout("timed out during pod rollover")
+        return _Response(200)
+
+    with mock.patch.object(client_module.requests, "post", side_effect=_post):
+        assert send_job_update(job_id="job-1", status="running") is True
+    assert len(calls) == 2
+
+
+def test_send_job_update_retries_transient_503(monkeypatch) -> None:
+    monkeypatch.setenv("ADAM_API_WORKLOAD_CREDENTIAL", "wl-secret")
+    client = _client()
+    monkeypatch.setattr(client_module, "get_adam_client", lambda: client)
+    monkeypatch.setattr(client_module.time, "sleep", lambda _: None)
+    calls: list[int] = []
+
+    def _post(url, json=None, headers=None, timeout=None):
+        calls.append(1)
+        if len(calls) < 3:
+            return _Response(503, text="Service Unavailable")
+        return _Response(200)
+
+    with mock.patch.object(client_module.requests, "post", side_effect=_post):
+        assert send_job_update(job_id="job-1", status="running") is True
+    assert len(calls) == 3
+
+
+def test_send_job_update_does_not_retry_404(monkeypatch) -> None:
+    monkeypatch.setenv("ADAM_API_WORKLOAD_CREDENTIAL", "wl-secret")
+    client = _client()
+    monkeypatch.setattr(client_module, "get_adam_client", lambda: client)
+    monkeypatch.setattr(client_module.time, "sleep", lambda _: None)
+    calls: list[int] = []
+
+    def _post(url, json=None, headers=None, timeout=None):
+        calls.append(1)
+        return _Response(404, text="Not Found")
+
+    with mock.patch.object(client_module.requests, "post", side_effect=_post):
+        assert send_job_update(job_id="job-1", status="running") is False
+    assert len(calls) == 1

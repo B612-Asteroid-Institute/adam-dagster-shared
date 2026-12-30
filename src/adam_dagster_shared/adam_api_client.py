@@ -1,6 +1,7 @@
 import base64
 import logging
 import os
+import time
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Dict, Optional
@@ -616,6 +617,70 @@ def get_adam_client() -> Optional[ADAMAPIClient]:
     return _adam_api_client
 
 
+_JOB_UPDATE_TIMEOUT_S = (5.0, 30.0)
+_JOB_UPDATE_MAX_ATTEMPTS = 3
+_JOB_UPDATE_RETRIABLE_STATUSES = frozenset({502, 503, 504})
+
+
+def _post_job_update_with_retry(
+    url: str,
+    *,
+    json_payload: Dict[str, Any],
+    headers: Dict[str, str],
+    timeout: tuple[float, float] = _JOB_UPDATE_TIMEOUT_S,
+    max_attempts: int = _JOB_UPDATE_MAX_ATTEMPTS,
+) -> requests.Response:
+    """POST a job update with bounded timeouts and transient network/5xx retries.
+
+    Prevents a single dropped TCP SYN during an ``adam-api`` rolling restart
+    from stalling the caller for the ~130s Linux SYN timeout and immediately
+    failing the update.
+    """
+    last_exc: requests.RequestException | None = None
+    last_response: requests.Response | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = requests.post(
+                url,
+                json=json_payload,
+                headers=headers,
+                timeout=timeout,
+            )
+            if (
+                response.status_code in _JOB_UPDATE_RETRIABLE_STATUSES
+                and attempt < max_attempts
+            ):
+                last_response = response
+                delay = float(2 ** (attempt - 1))
+                logging.warning(
+                    "Transient %s from job-update webhook (attempt %d/%d); retrying in %.1fs",
+                    response.status_code,
+                    attempt,
+                    max_attempts,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            return response
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt >= max_attempts:
+                raise
+            delay = float(2 ** (attempt - 1))
+            logging.warning(
+                "Transient transport error sending job update (attempt %d/%d): %s; retrying in %.1fs",
+                attempt,
+                max_attempts,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+    if last_response is not None:  # pragma: no cover
+        return last_response
+    assert last_exc is not None  # pragma: no cover
+    raise last_exc  # pragma: no cover
+
+
 def send_job_update(
     job_id: str,
     status: str,
@@ -679,8 +744,10 @@ def send_job_update(
             if api_client._access_token:
                 headers["Authorization"] = f"Bearer {api_client._access_token}"
 
-        # Make request
-        response = requests.post(url, json=job_update_data, headers=headers)
+        # Make request with explicit connect/read timeout and transient retries
+        response = _post_job_update_with_retry(
+            url, json_payload=job_update_data, headers=headers
+        )
 
         # Retry on 401 (Unauthorized) or 400 (Bad Request with auth errors)
         if (
@@ -692,7 +759,9 @@ def send_job_update(
             api_client._access_token = None
             if api_client._refresh_access_token():
                 headers["Authorization"] = f"Bearer {api_client._access_token}"
-                response = requests.post(url, json=job_update_data, headers=headers)
+                response = _post_job_update_with_retry(
+                    url, json_payload=job_update_data, headers=headers
+                )
         elif response.status_code in [401, 403] and workload_credential:
             # Transitional resilience: a not-yet-seeded credential must not
             # freeze job updates while the legacy token still works.
@@ -702,7 +771,9 @@ def send_job_update(
             )
             if api_client.refresh_token and api_client._refresh_access_token():
                 headers["Authorization"] = f"Bearer {api_client._access_token}"
-                response = requests.post(url, json=job_update_data, headers=headers)
+                response = _post_job_update_with_retry(
+                    url, json_payload=job_update_data, headers=headers
+                )
 
         success = response.status_code == 200
         if success:
